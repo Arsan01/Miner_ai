@@ -29,11 +29,42 @@
   let chartHitRegions = {}; // Menyimpan area interaktif hover per canvas
 
   /* =========================================================================
-     2. ENGINE INFERENSI CLIENT-SIDE (MLP, XGBOOST, QRF)
+     2. ENGINE INFERENSI CLIENT-SIDE (GP, MLP, QRF, XGBOOST lama)
      ========================================================================= */
+  function paramValue(params, key) {
+    const raw = Number(params[key === "gamma" ? "y" : key]);
+    const transform = bundle.metadata && bundle.metadata.feature_transform;
+    if (key === "UCS" && transform && transform.UCS === "log") return Math.log(raw);
+    return raw;
+  }
+
+  function finalizeQuantiles(model, vals, params) {
+    const crossing = vals[0] > vals[1] || vals[1] > vals[2];
+    const sorted = [...vals].sort((a, b) => a - b);
+    if (bundle.metadata && bundle.metadata.target === "log_fk") {
+      const tinggi = params && Number(params.H) >= 85 && Number(params.alpha) >= 65;
+      const rendah = params && Number(params.UCS) < 15;
+      const strata = tinggi && rendah ? "ucs_rendah_tinggi_curam" : tinggi ? "tinggi_curam" : rendah ? "ucs_rendah" : "umum";
+      const byStrata = model.conformal_q_log_by_strata;
+      const qRaw = Number(byStrata && byStrata[strata] !== undefined ? byStrata[strata] : model.conformal_q_log || 0);
+      const q = Math.max(0, qRaw); // dikunci: conformal hanya melebarkan interval
+      return { p10: Math.exp(sorted[0] - q), p50: Math.exp(sorted[1]), p90: Math.exp(sorted[2] + q), crossing };
+    }
+    return { p10: Math.max(0.1, sorted[0]), p50: Math.max(0.1, sorted[1]), p90: Math.max(0.1, sorted[2]), crossing };
+  }
+
+  function evaluationFolds() {
+    if (bundle.evaluation && Array.isArray(bundle.evaluation.folds)) return bundle.evaluation.folds;
+    const oof = (bundle.evaluation && bundle.evaluation.oof) || {};
+    return ["qrf", "xgboost", "gp", "mlp"].filter((m) => oof[m]).map((m) => {
+      const r = oof[m].calibrated_foldwise_honest || oof[m].calibrated_oof_same || oof[m].raw_oof;
+      return { model: m, fold: "OOF", r2: r.r2, rmse: r.rmse, mae: r.mae, picp: r.picp };
+    });
+  }
+
   function predictMLP(params) {
     const mlp = bundle.models.mlp;
-    const xRaw = FEATURE_KEYS.map((k) => Number(params[k]));
+    const xRaw = FEATURE_KEYS.map((k) => paramValue(params, k));
     const xNorm = xRaw.map((v, i) => (v - mlp.scaler.mean[i]) / (mlp.scaler.std[i] || 1));
 
     // Hidden layer (tanh)
@@ -51,18 +82,48 @@
       for (let c = 0; c < h.length; c++) {
         sum += row[c] * h[c];
       }
-      return Math.max(0.1, sum);
+      return sum;
     });
+    return finalizeQuantiles(mlp, out, params);
+  }
 
-    // Pastikan urutan monoton P10 <= P50 <= P90
-    out.sort((a, b) => a - b);
-    return { p10: out[0], p50: out[1], p90: out[2] };
+
+  function predictGP(params) {
+    const gp = bundle.models.gp;
+    const xRaw = FEATURE_KEYS.map((k) => paramValue(params, k));
+    const x = xRaw.map((v, i) => (v - gp.scaler.mean[i]) / (gp.scaler.std[i] || 1));
+    const ls = gp.kernel_params.length_scale;
+    const c = gp.kernel_params.constant_value;
+    const Xt = gp.X_train_scaled;
+    const kStar = new Array(Xt.length);
+    let muNorm = 0;
+    for (let i = 0; i < Xt.length; i++) {
+      let d2 = 0;
+      for (let j = 0; j < x.length; j++) { const d = (x[j] - Xt[i][j]) / ls[j]; d2 += d * d; }
+      kStar[i] = c * Math.exp(-0.5 * d2);
+      muNorm += kStar[i] * gp.alpha[i];
+    }
+    const mu = muNorm * gp.y_std + gp.y_mean;
+    // sigma: var = c - ||L^-1 k*||^2, forward substitution
+    const L = gp.L;
+    const v = new Array(Xt.length).fill(0);
+    for (let i = 0; i < Xt.length; i++) {
+      let sum = kStar[i];
+      const row = L[i];
+      for (let j = 0; j < i; j++) sum -= row[j] * v[j];
+      v[i] = sum / row[i];
+    }
+    let v2 = 0;
+    for (let i = 0; i < v.length; i++) v2 += v[i] * v[i];
+    const sigma = Math.sqrt(Math.max(0, c - v2)) * gp.y_std;
+    const z = 1.2815515655446004;
+    return finalizeQuantiles(gp, [mu - z * sigma, mu, mu + z * sigma], params);
   }
 
   function traverseRegressionTree(node, params) {
     let curr = node;
     while (curr && curr.v === undefined) {
-      const val = Number(params[curr.f]);
+      const val = paramValue(params, curr.f);
       curr = val <= curr.t ? curr.l : curr.r;
     }
     return curr && typeof curr.v === "number" ? curr.v : 0;
@@ -76,11 +137,11 @@
       for (let i = 0; i < trees.length; i++) {
         sum += traverseRegressionTree(trees[i], params);
       }
-      return Math.max(0.1, sum);
+      return sum;
     };
 
-    const vals = [calcQuantile("p10"), calcQuantile("p50"), calcQuantile("p90")].sort((a, b) => a - b);
-    return { p10: vals[0], p50: vals[1], p90: vals[2] };
+    const vals = [calcQuantile("p10"), calcQuantile("p50"), calcQuantile("p90")];
+    return finalizeQuantiles(xgb, vals, params);
   }
 
   function computeEmpiricalQuantile(sortedArr, q) {
@@ -101,7 +162,7 @@
     for (let i = 0; i < qrf.trees.length; i++) {
       let curr = qrf.trees[i];
       while (curr && !curr.samples) {
-        const val = Number(params[curr.f]);
+        const val = paramValue(params, curr.f);
         curr = val <= curr.t ? curr.l : curr.r;
       }
       if (curr && Array.isArray(curr.samples)) {
@@ -112,26 +173,31 @@
     }
 
     pooledSamples.sort((a, b) => a - b);
-    return {
-      p10: Math.max(0.1, computeEmpiricalQuantile(pooledSamples, 0.10)),
-      p50: Math.max(0.1, computeEmpiricalQuantile(pooledSamples, 0.50)),
-      p90: Math.max(0.1, computeEmpiricalQuantile(pooledSamples, 0.90))
-    };
+    return finalizeQuantiles(qrf, [
+      computeEmpiricalQuantile(pooledSamples, 0.10),
+      computeEmpiricalQuantile(pooledSamples, 0.50),
+      computeEmpiricalQuantile(pooledSamples, 0.90)
+    ], params);
   }
 
   function predictAllModels(params) {
     const qrf = predictQRF(params);
-    const xgboost = predictXGBoost(params);
     const mlp = predictMLP(params);
-    const consensusP50 = (qrf.p50 + xgboost.p50 + mlp.p50) / 3;
-    const avgP10 = (qrf.p10 + xgboost.p10 + mlp.p10) / 3;
-    const avgP90 = (qrf.p90 + xgboost.p90 + mlp.p90) / 3;
+    const gp = bundle.models.gp ? predictGP(params) : null;
+    const xgboost = bundle.models.xgboost ? predictXGBoost(params) : gp;
+    // GP model utama bila bundle v6; MLP tetap utama untuk bundle lama.
+    const primary = gp || mlp;
+    const consensusP50 = primary.p50;
+    const avgP10 = primary.p10;
+    const avgP90 = primary.p90;
+    const envelopeP10 = Math.min(qrf.p10, xgboost.p10, mlp.p10);
 
-    return { qrf, xgboost, mlp, consensusP50, avgP10, avgP90 };
+    return { qrf, xgboost, gp, mlp, primary, consensusP50, avgP10, avgP90, envelopeP10 };
   }
 
   function predictSingleModel(modelKey, params) {
-    if (modelKey === "xgboost") return predictXGBoost(params);
+    if (modelKey === "gp") return predictGP(params);
+    if (modelKey === "xgboost") return bundle.models.xgboost ? predictXGBoost(params) : predictGP(params);
     if (modelKey === "mlp") return predictMLP(params);
     return predictQRF(params);
   }
@@ -159,8 +225,8 @@
       return {
         code: "warn",
         badgeClass: "badge-warn",
-        label: "MEMENUHI (P10 < 1,30)",
-        bannerTitle: "MEMENUHI MEDIAN, RISIKO KUANTIL BAWAH (P10 < 1,30)"
+        label: "WASPADA (P10 < 1,30)",
+        bannerTitle: "MEMENUHI P50 MODEL UTAMA, RISIKO KUANTIL BAWAH (P10 < 1,30)"
       };
     }
     return {
@@ -264,17 +330,25 @@
     banner.className = `status-banner status-${overallStatus.code}`;
     document.getElementById("statusBadge").textContent = overallStatus.bannerTitle;
     document.getElementById("statusHeadline").textContent =
-      `Median Konsensus FK (P50) = ${fmt(res.consensusP50, 2)}`;
+      `FK ${bundle.models.gp ? "GP" : "MLP"} (P50) = ${fmt(res.consensusP50, 2)}`;
 
     if (overallStatus.code === "danger") {
       document.getElementById("statusSubtext").textContent =
         "PERINGATAN REKAYASA: FK berada di bawah ambang desain 1,30. Pertimbangkan melandaikan sudut lereng (α), menurunkan tinggi (H), atau memperbaiki drainase (ru).";
     } else if (overallStatus.code === "warn") {
       document.getElementById("statusSubtext").textContent =
-        "Median FK memenuhi ≥ 1,30, namun batas bawah kuantil P10 jatuh di bawah 1,30 (probabilitas kegagalan kriteria > 10% akibat variasi parameter batuan).";
+        `P50 ${bundle.models.gp ? "GP" : "MLP"} memenuhi ≥ 1,30, namun P10-nya jatuh di bawah 1,30 (ketidakpastian model; bukan sebaran parameter lapangan).`;
     } else {
       document.getElementById("statusSubtext").textContent =
         "Seluruh kuantil P10–P90 berada di atas ambang kriteria desain FK ≥ 1,30.";
+    }
+
+    document.getElementById("statusSubtext").textContent +=
+      ` Envelope P10 terendah tiga model = ${fmt(res.envelopeP10, 2)} (keterangan konservatif, bukan penentu status).`;
+
+    if (params.ru >= 0.4 && params.alpha >= 70) {
+      document.getElementById("statusSubtext").textContent +=
+        " PERINGATAN WILAYAH JARANG DATA: ru \u2265 0,4 dan \u03b1 \u2265 70\u00b0 cenderung overestimate pada validasi eksternal (sampel kecil); verifikasi dengan analisis limit equilibrium sebelum keputusan desain.";
     }
 
     document.getElementById("kpiRange").textContent = `${fmt(res.avgP10, 2)} – ${fmt(res.avgP90, 2)}`;
@@ -282,7 +356,7 @@
     // Update 3 Kartu Model & Tabel
     const modelsList = [
       { key: "qrf", name: "Quantile Random Forest (QRF)", data: res.qrf },
-      { key: "xgboost", name: "XGBoost Quantile", data: res.xgboost },
+      { key: bundle.models.gp ? "gp" : "xgboost", name: bundle.models.gp ? "Gaussian Process (GP)" : "XGBoost Quantile", data: res.xgboost },
       { key: "mlp", name: "MLP Quantile", data: res.mlp }
     ];
 
@@ -301,7 +375,7 @@
       card.innerHTML = `
         <div class="m-card-head">
           <span class="m-card-title">${m.name}</span>
-          <span class="badge ${st.badgeClass}">${st.label}</span>
+          <span class="badge ${st.badgeClass}">${st.label}${m.data.crossing ? " · crossing" : ""}</span>
         </div>
         <div class="m-card-p50" style="color:${isUnsafe ? "var(--danger)" : "var(--text-primary)"}">
           FK ${fmt(m.data.p50, 2)} <small style="font-size:12px;font-weight:500;color:var(--text-muted)">(P50)</small>
@@ -411,7 +485,7 @@
   function renderSingleCharts() {
     if (!latestSingleOutput) return;
     renderQuantileCompareChart(latestSingleOutput.res);
-    renderLocalSensitivityChart(latestSingleOutput.params, latestSingleOutput.res.consensusP50);
+    renderLocalSensitivityChart(latestSingleOutput.params, latestSingleOutput.res.mlp.p50);
   }
 
   function renderQuantileCompareChart(res) {
@@ -425,7 +499,7 @@
 
     const items = [
       { label: "QRF", color: "#1d4ed8", ...res.qrf },
-      { label: "XGBoost", color: "#0f766e", ...res.xgboost },
+      { label: bundle.models.gp ? "GP" : "XGBoost", color: "#0f766e", ...res.xgboost },
       { label: "MLP", color: "#6d28d9", ...res.mlp }
     ];
 
@@ -538,8 +612,8 @@
     const deltas = FEATURE_KEYS.map((key) => {
       const pLow = { ...baseParams, [key]: Math.max(0.01, baseParams[key] * 0.8) };
       const pHigh = { ...baseParams, [key]: baseParams[key] * 1.2 };
-      const fkLow = predictAllModels(pLow).consensusP50 - baseFK;
-      const fkHigh = predictAllModels(pHigh).consensusP50 - baseFK;
+      const fkLow = predictMLP(pLow).p50 - baseFK;
+      const fkHigh = predictMLP(pHigh).p50 - baseFK;
       return { key, fkLow, fkHigh, swing: Math.abs(fkHigh - fkLow) };
     }).sort((a, b) => b.swing - a.swing);
 
@@ -824,9 +898,9 @@
      8. TAB 3: EVALUASI 5-FOLD CROSS-VALIDATION
      ========================================================================= */
   function computeEvalSummary() {
-    const folds = bundle.evaluation.folds;
-    const modelKeys = ["qrf", "xgboost", "mlp"];
-    const names = { qrf: "Quantile Random Forest (QRF)", xgboost: "XGBoost Quantile", mlp: "MLP Quantile" };
+    const folds = evaluationFolds();
+    const modelKeys = ["qrf", "xgboost", "gp", "mlp"].filter((k) => bundle.models[k]);
+    const names = { qrf: "Quantile Random Forest (QRF)", xgboost: "XGBoost Quantile", gp: "Gaussian Process (GP)", mlp: "MLP Quantile" };
 
     return modelKeys.map((mk) => {
       const sub = folds.filter((f) => f.model === mk);
@@ -850,7 +924,7 @@
   function renderEvalTab() {
     const filter = document.getElementById("evalFoldFilter").value;
     const tbody = document.getElementById("evalMetricsBody");
-    const names = { qrf: "Quantile Random Forest (QRF)", xgboost: "XGBoost Quantile", mlp: "MLP Quantile" };
+    const names = { qrf: "Quantile Random Forest (QRF)", xgboost: "XGBoost Quantile", gp: "Gaussian Process (GP)", mlp: "MLP Quantile" };
     const summary = computeEvalSummary();
 
     if (filter === "summary") {
@@ -875,7 +949,7 @@
         })
         .join("");
     } else {
-      const rows = bundle.evaluation.folds.filter((f) => filter === "all_folds" || String(f.fold) === filter);
+      const rows = evaluationFolds().filter((f) => filter === "all_folds" || String(f.fold) === filter);
       tbody.innerHTML = rows
         .map((r) => {
           const picpPct = r.picp * 100;
@@ -975,7 +1049,7 @@
       const plotW = width - pad.left - pad.right;
       const plotH = height - pad.top - pad.bottom;
 
-      const folds = bundle.evaluation.folds;
+      const folds = evaluationFolds();
       const maxErr = Math.max(0.08, ...folds.map((f) => f.rmse)) * 1.1;
       const toY = (v) => pad.top + plotH - (v / maxErr) * plotH;
       const toX = (foldNum) => pad.left + ((foldNum - 1) / 4) * plotW;
@@ -1403,8 +1477,8 @@
       reader.onload = (ev) => {
         try {
           const parsed = JSON.parse(ev.target.result);
-          if (!parsed.models || !parsed.models.mlp || !parsed.models.xgboost || !parsed.models.qrf) {
-            alert("Format JSON tidak valid: harus memuat objek 'models' (mlp, xgboost, qrf).");
+          if (!parsed.models || !parsed.models.mlp || !(parsed.models.xgboost || parsed.models.gp) || !parsed.models.qrf) {
+            alert("Format JSON tidak valid: harus memuat objek 'models' (mlp, gp/xgboost, qrf).");
             return;
           }
           bundle = parsed;

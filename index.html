@@ -17,7 +17,7 @@
       </div>
     </div>
     <div class="topbar-right">
-      <span id="activeModelTag" class="meta-pill" title="Sumber artefak model aktif">Model: Default Calibrated v1.0</span>
+      <span id="activeModelTag" class="meta-pill" title="Sumber artefak model aktif">Model: Bundle v6 — GP utama</span>
       <button type="button" id="btnDownloadTemplate" class="btn btn-secondary btn-sm" title="Unduh template CSV 8 parameter">
         Unduh Template CSV
       </button>
@@ -425,7 +425,7 @@
             <label for="shapModelSelect" class="inline-label">Pilih Model:</label>
             <select id="shapModelSelect" class="select-sm">
               <option value="qrf">Quantile Random Forest (QRF)</option>
-              <option value="xgboost">XGBoost Quantile</option>
+              <option value="gp">Gaussian Process (GP)</option>
               <option value="mlp">MLP Quantile</option>
             </select>
           </div>
@@ -478,7 +478,7 @@
           <div class="btn-group">
             <select id="designModelSelect" class="select-sm" aria-label="Pilih model untuk design curve">
               <option value="qrf">Model: QRF (Quantile Random Forest)</option>
-              <option value="xgboost">Model: XGBoost Quantile</option>
+              <option value="gp">Model: Gaussian Process (GP)</option>
               <option value="mlp">Model: MLP Quantile</option>
             </select>
             <select id="designModeSelect" class="select-sm" aria-label="Pilih jenis grafik desain">
